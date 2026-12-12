@@ -69,6 +69,51 @@ class ReviewRepository {
 
     private class HttpStatusException(val code: Int, message: String) : Exception(message)
 
+    sealed class ConnectionStatus {
+        data class Connected(val source: String, val detail: String) : ConnectionStatus()
+        data class Failed(val reason: String) : ConnectionStatus()
+    }
+
+    /**
+     * Checks live /health against custom demo server (if entered), else USB local -> Render.
+     */
+    suspend fun checkConnection(customInput: String?): ConnectionStatus {
+        val customUrl = RetrofitClient.normalizeServerUrl(customInput)
+        if (!customUrl.isNullOrBlank()) {
+            return try {
+                val resp = RetrofitClient.buildCustomInstance(customUrl).healthCheck()
+                if (resp.isSuccessful) {
+                    ConnectionStatus.Connected("Demo Laptop", customUrl.removeSuffix("/"))
+                } else {
+                    ConnectionStatus.Failed("Server returned HTTP ${resp.code()} at $customUrl — Render fallback ready")
+                }
+            } catch (e: Exception) {
+                ConnectionStatus.Failed("Not reachable at ${customUrl.removeSuffix("/")} (${e.javaClass.simpleName}) — Render/USB fallback active")
+            }
+        }
+
+        // Check USB local first (fast 2s connect timeout)
+        try {
+            val localResp = localApi.healthCheck()
+            if (localResp.isSuccessful) {
+                return ConnectionStatus.Connected("Local Laptop (USB)", "127.0.0.1:8000")
+            }
+        } catch (_: Exception) {
+            // Try Render next
+        }
+
+        return try {
+            val cloudResp = cloudApi.healthCheck()
+            if (cloudResp.isSuccessful) {
+                ConnectionStatus.Connected("Render Cloud", "reviewtrust.onrender.com")
+            } else {
+                ConnectionStatus.Failed("Render returned HTTP ${cloudResp.code()}")
+            }
+        } catch (e: Exception) {
+            ConnectionStatus.Failed("Cannot reach Local USB or Render (${e.javaClass.simpleName})")
+        }
+    }
+
     /**
      * Sends a product URL to the backend for fake-review analysis.
      * Cascades Custom Demo Server -> Local USB Tunnel -> Render Cloud on any failure.

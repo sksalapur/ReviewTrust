@@ -82,6 +82,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -105,11 +106,15 @@ import com.reviewtrust.ui.theme.ReviewTrustTheme
 fun HomeScreen(viewModel: ReviewViewModel) {
     val uiState by viewModel.uiState.collectAsState()
     val customServer by viewModel.customServer.collectAsState()
+    val connectionState by viewModel.connectionState.collectAsState()
     val context = LocalContext.current
     HomeContent(
         state = uiState,
         customServer = customServer,
+        connectionState = connectionState,
         onCustomServerChange = { viewModel.updateCustomServer(it, context) },
+        onTestConnection = { viewModel.testServerConnection() },
+        onClearCustomServer = { viewModel.clearCustomServer(context) },
         onRetry = { viewModel.retry() },
         onDeepAnalysis = { viewModel.deepAnalysis() },
         onAnalyzeUrl = { viewModel.analyzeManualUrl(it) },
@@ -125,7 +130,10 @@ fun HomeScreen(viewModel: ReviewViewModel) {
 private fun HomeContent(
     state: AnalysisUiState,
     customServer: String = "",
+    connectionState: ConnectionUiState = ConnectionUiState.Idle,
     onCustomServerChange: (String) -> Unit = {},
+    onTestConnection: () -> Unit = {},
+    onClearCustomServer: () -> Unit = {},
     onRetry: () -> Unit = {},
     onDeepAnalysis: () -> Unit = {},
     onAnalyzeUrl: (String) -> Unit = {},
@@ -150,7 +158,10 @@ private fun HomeContent(
         when (state) {
             is AnalysisUiState.Idle -> DefaultInstructionsCard(
                 customServer = customServer,
+                connectionState = connectionState,
                 onCustomServerChange = onCustomServerChange,
+                onTestConnection = onTestConnection,
+                onClearCustomServer = onClearCustomServer,
                 onAnalyzeUrl = onAnalyzeUrl
             )
             is AnalysisUiState.UrlReceived -> SharedUrlCard(url = state.url)
@@ -1237,11 +1248,15 @@ private fun SharedUrlCard(url: String) {
 @Composable
 private fun DefaultInstructionsCard(
     customServer: String = "",
+    connectionState: ConnectionUiState = ConnectionUiState.Idle,
     onCustomServerChange: (String) -> Unit = {},
+    onTestConnection: () -> Unit = {},
+    onClearCustomServer: () -> Unit = {},
     onAnalyzeUrl: (String) -> Unit = {}
 ) {
     var manualUrl by remember { mutableStateOf("") }
     var showServerConfig by remember { mutableStateOf(customServer.isNotBlank()) }
+    val focusManager = LocalFocusManager.current
 
     DashboardCard {
         Column(
@@ -1250,6 +1265,14 @@ private fun DefaultInstructionsCard(
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // Live Backend Connection Status Pill
+            ConnectionStatusPill(
+                connectionState = connectionState,
+                onRefresh = onTestConnection
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
             Text(
                 text = "Share a product link from Flipkart, Amazon, Nykaa, Myntra, or Meesho — or paste one below to analyze reviews.",
                 fontSize = 15.sp,
@@ -1314,14 +1337,123 @@ private fun DefaultInstructionsCard(
                     OutlinedTextField(
                         value = customServer,
                         onValueChange = onCustomServerChange,
-                        placeholder = { Text("e.g. 192.168.1.10:8765 (blank = USB/Render)") },
+                        placeholder = { Text("e.g. 192.168.43.10:8765 (blank = USB/Render)") },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                focusManager.clearFocus()
+                                onTestConnection()
+                            }
+                        ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                focusManager.clearFocus()
+                                onTestConnection()
+                            },
+                            enabled = connectionState !is ConnectionUiState.Checking,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = if (connectionState is ConnectionUiState.Checking) "Checking..." else "Connect & Test",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        if (customServer.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onClearCustomServer()
+                                },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Clear", fontSize = 13.sp)
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ConnectionStatusPill(
+    connectionState: ConnectionUiState,
+    onRefresh: () -> Unit
+) {
+    val (bgColor, textColor, label) = when (connectionState) {
+        is ConnectionUiState.Checking -> Triple(
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+            MaterialTheme.colorScheme.primary,
+            "Checking backend connection..."
+        )
+        is ConnectionUiState.Connected -> Triple(
+            Green500.copy(alpha = 0.14f),
+            Green500,
+            "Connected: ${connectionState.source} (${connectionState.detail})"
+        )
+        is ConnectionUiState.Failed -> Triple(
+            Orange500.copy(alpha = 0.14f),
+            Orange500,
+            connectionState.message
+        )
+        is ConnectionUiState.Idle -> Triple(
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            "Tap to check backend connection"
+        )
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(bgColor)
+            .clickable { onRefresh() }
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        if (connectionState is ConnectionUiState.Checking) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = textColor
+            )
+        } else {
+            Icon(
+                imageVector = when (connectionState) {
+                    is ConnectionUiState.Connected -> Icons.Filled.CheckCircle
+                    is ConnectionUiState.Failed -> Icons.Filled.Warning
+                    else -> Icons.Filled.Refresh
+                },
+                contentDescription = null,
+                tint = textColor,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = textColor,
+            textAlign = TextAlign.Center
+        )
     }
 }
 

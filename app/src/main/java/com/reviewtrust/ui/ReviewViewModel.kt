@@ -31,6 +31,13 @@ sealed class AnalysisUiState {
     data class Error(val url: String, val message: String) : AnalysisUiState()
 }
 
+sealed class ConnectionUiState {
+    data object Idle : ConnectionUiState()
+    data object Checking : ConnectionUiState()
+    data class Connected(val source: String, val detail: String) : ConnectionUiState()
+    data class Failed(val message: String) : ConnectionUiState()
+}
+
 class ReviewViewModel : ViewModel() {
 
     companion object {
@@ -50,9 +57,39 @@ class ReviewViewModel : ViewModel() {
     private val _customServer = MutableStateFlow(RetrofitClient.customBaseUrl ?: "")
     val customServer: StateFlow<String> = _customServer.asStateFlow()
 
+    private val _connectionState = MutableStateFlow<ConnectionUiState>(ConnectionUiState.Idle)
+    val connectionState: StateFlow<ConnectionUiState> = _connectionState.asStateFlow()
+
+    init {
+        testServerConnection()
+    }
+
     fun updateCustomServer(raw: String, context: android.content.Context? = null) {
         _customServer.value = raw
         RetrofitClient.setCustomServer(raw, context)
+        if (_connectionState.value !is ConnectionUiState.Checking) {
+            _connectionState.value = ConnectionUiState.Idle
+        }
+    }
+
+    fun clearCustomServer(context: android.content.Context? = null) {
+        updateCustomServer("", context)
+        testServerConnection()
+    }
+
+    fun testServerConnection() {
+        val target = _customServer.value
+        _connectionState.value = ConnectionUiState.Checking
+        viewModelScope.launch {
+            when (val res = repository.checkConnection(target)) {
+                is ReviewRepository.ConnectionStatus.Connected -> {
+                    _connectionState.value = ConnectionUiState.Connected(res.source, res.detail)
+                }
+                is ReviewRepository.ConnectionStatus.Failed -> {
+                    _connectionState.value = ConnectionUiState.Failed(res.reason)
+                }
+            }
+        }
     }
 
     /**

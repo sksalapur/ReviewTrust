@@ -24,18 +24,20 @@ object RetrofitClient {
     var customBaseUrl: String? = null
         private set
 
+    fun normalizeServerUrl(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            trimmed
+        } else {
+            "http://$trimmed"
+        }
+        return if (withScheme.endsWith("/")) withScheme else "$withScheme/"
+    }
+
     fun setCustomServer(raw: String?, context: Context? = null) {
         val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty()) {
-            customBaseUrl = null
-        } else {
-            val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-                trimmed
-            } else {
-                "http://$trimmed"
-            }
-            customBaseUrl = if (withScheme.endsWith("/")) withScheme else "$withScheme/"
-        }
+        customBaseUrl = normalizeServerUrl(trimmed)
         context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             ?.edit()
             ?.putString(KEY_CUSTOM_SERVER, trimmed)
