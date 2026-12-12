@@ -71,49 +71,48 @@ class ReviewRepository {
 
     /**
      * Sends a product URL to the backend for fake-review analysis.
+     * Cascades Custom Demo Server -> Local USB Tunnel -> Render Cloud on any failure.
      */
     suspend fun analyzeProduct(productUrl: String, analysisMode: String = "normal"): Result<AnalysisResponse> {
         val request = AnalysisRequest(productUrl, analysisMode)
+        var lastNonFatalError: Throwable? = null
 
-        // 1. Try local laptop backend first when USB-tethered with `adb reverse tcp:8000 tcp:8000`
-        val localError: Throwable? = try {
-            val localResult = executeOn(localApi, "Local", request)
-            if (localResult.isSuccess) return localResult
-            val err = localResult.exceptionOrNull()
-            // Fall back to Render if local hit rate-limit (429) or gateway/server error (5xx)
-            if (err is HttpStatusException && err.code != 429 && err.code < 500) {
-                return localResult
+        // 0. Optional custom demo backend URL (e.g. friend's laptop LAN IP:8765)
+        val customUrl = RetrofitClient.customBaseUrl
+        if (!customUrl.isNullOrBlank()) {
+            try {
+                val customApi = RetrofitClient.buildCustomInstance(customUrl)
+                val customResult = executeOn(customApi, "Custom($customUrl)", request)
+                if (customResult.isSuccess) return customResult
+                lastNonFatalError = customResult.exceptionOrNull()
+                Log.w(TAG, "[Custom] failed (${lastNonFatalError?.message}), trying USB/Render fallback")
+            } catch (e: Exception) {
+                Log.w(TAG, "[Custom] unreachable ($customUrl: ${e.message}), trying USB/Render fallback")
             }
-            Log.w(TAG, "[Local] non-fatal HTTP error (${err?.message}), trying Render fallback")
-            err
-        } catch (e: IOException) {
-            val isUnreachable = e is ConnectException ||
-                (e is SocketTimeoutException && !(e.message ?: "").contains("read", ignoreCase = true)) ||
-                (e.message ?: "").contains("failed to connect", ignoreCase = true)
-            if (!isUnreachable) {
-                Log.e(TAG, "[Local] I/O failure during analysis", e)
-                return Result.failure(e)
-            }
-            Log.d(TAG, "[Local] not running (${e.message}), using Render backend")
-            null
-        } catch (e: Exception) {
-            Log.w(TAG, "[Local] unexpected failure (${e.message}), trying Render backend")
-            null
         }
 
-        // 2. Fallback / primary cloud backend on Render
+        // 1. Local USB-tunnelled backend (`adb reverse tcp:8000 tcp:8765`)
+        try {
+            val localResult = executeOn(localApi, "Local", request)
+            if (localResult.isSuccess) return localResult
+            lastNonFatalError = localResult.exceptionOrNull()
+            Log.w(TAG, "[Local] returned error (${lastNonFatalError?.message}), falling back to Render")
+        } catch (e: Exception) {
+            Log.w(TAG, "[Local] failed/unreachable (${e.message}), falling back to Render")
+        }
+
+        // 2. Hosted Render cloud backend (always reachable if local/custom fails)
         return try {
             val cloudResult = executeOn(cloudApi, "Render", request)
-            if (cloudResult.isFailure && localError != null) {
-                // Keep the clearest message if both failed
+            if (cloudResult.isFailure && lastNonFatalError != null) {
                 val cloudMsg = cloudResult.exceptionOrNull()?.message.orEmpty()
-                if (cloudMsg.isBlank()) Result.failure(localError) else cloudResult
+                if (cloudMsg.isBlank()) Result.failure(lastNonFatalError) else cloudResult
             } else {
                 cloudResult
             }
         } catch (e: Exception) {
             Log.e(TAG, "[Render] network failure", e)
-            Result.failure(e)
+            Result.failure(lastNonFatalError ?: e)
         }
     }
 }

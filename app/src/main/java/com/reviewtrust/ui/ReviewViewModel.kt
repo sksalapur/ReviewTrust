@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.reviewtrust.models.AnalysisResponse
+import com.reviewtrust.network.RetrofitClient
 import com.reviewtrust.repository.ReviewRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +46,14 @@ class ReviewViewModel : ViewModel() {
 
     private val _uiState = MutableStateFlow<AnalysisUiState>(AnalysisUiState.Idle)
     val uiState: StateFlow<AnalysisUiState> = _uiState.asStateFlow()
+
+    private val _customServer = MutableStateFlow(RetrofitClient.customBaseUrl ?: "")
+    val customServer: StateFlow<String> = _customServer.asStateFlow()
+
+    fun updateCustomServer(raw: String, context: android.content.Context? = null) {
+        _customServer.value = raw
+        RetrofitClient.setCustomServer(raw, context)
+    }
 
     /**
      * Extracts and analyzes a product URL pasted manually into the UI.

@@ -104,8 +104,12 @@ import com.reviewtrust.ui.theme.ReviewTrustTheme
 @Composable
 fun HomeScreen(viewModel: ReviewViewModel) {
     val uiState by viewModel.uiState.collectAsState()
+    val customServer by viewModel.customServer.collectAsState()
+    val context = LocalContext.current
     HomeContent(
         state = uiState,
+        customServer = customServer,
+        onCustomServerChange = { viewModel.updateCustomServer(it, context) },
         onRetry = { viewModel.retry() },
         onDeepAnalysis = { viewModel.deepAnalysis() },
         onAnalyzeUrl = { viewModel.analyzeManualUrl(it) },
@@ -120,6 +124,8 @@ fun HomeScreen(viewModel: ReviewViewModel) {
 @Composable
 private fun HomeContent(
     state: AnalysisUiState,
+    customServer: String = "",
+    onCustomServerChange: (String) -> Unit = {},
     onRetry: () -> Unit = {},
     onDeepAnalysis: () -> Unit = {},
     onAnalyzeUrl: (String) -> Unit = {},
@@ -142,7 +148,11 @@ private fun HomeContent(
 
         // ── State-based content ─────────────────────────────────────────
         when (state) {
-            is AnalysisUiState.Idle -> DefaultInstructionsCard(onAnalyzeUrl = onAnalyzeUrl)
+            is AnalysisUiState.Idle -> DefaultInstructionsCard(
+                customServer = customServer,
+                onCustomServerChange = onCustomServerChange,
+                onAnalyzeUrl = onAnalyzeUrl
+            )
             is AnalysisUiState.UrlReceived -> SharedUrlCard(url = state.url)
             is AnalysisUiState.Loading -> LoadingCard(url = state.url, isDeep = state.isDeep)
             is AnalysisUiState.Success -> Dashboard(
@@ -1225,8 +1235,13 @@ private fun SharedUrlCard(url: String) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 @Composable
-private fun DefaultInstructionsCard(onAnalyzeUrl: (String) -> Unit = {}) {
+private fun DefaultInstructionsCard(
+    customServer: String = "",
+    onCustomServerChange: (String) -> Unit = {},
+    onAnalyzeUrl: (String) -> Unit = {}
+) {
     var manualUrl by remember { mutableStateOf("") }
+    var showServerConfig by remember { mutableStateOf(customServer.isNotBlank()) }
 
     DashboardCard {
         Column(
@@ -1279,6 +1294,32 @@ private fun DefaultInstructionsCard(onAnalyzeUrl: (String) -> Unit = {}) {
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 15.sp
                 )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Text(
+                text = if (showServerConfig) "Hide Demo Server Override" else "Demo Server Override (Optional)",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .clickable { showServerConfig = !showServerConfig }
+                    .padding(vertical = 4.dp)
+            )
+
+            AnimatedVisibility(visible = showServerConfig) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = customServer,
+                        onValueChange = onCustomServerChange,
+                        placeholder = { Text("e.g. 192.168.1.10:8765 (blank = USB/Render)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
     }
