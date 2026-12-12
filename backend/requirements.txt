@@ -8,7 +8,8 @@ uvicorn[standard]>=0.29.0
 pydantic>=2.7.1
 
 # ── Machine Learning (requires wheels for your Python version) ─────────────────
-scikit-learn>=1.5.0
+# Pin 1.8.0 to match the pre-trained Tree pickle in backend/models/fake_review_model.pkl
+scikit-learn==1.8.0
 pandas>=2.2.2
 numpy>=2.0.0
 joblib>=1.4.0

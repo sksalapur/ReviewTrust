@@ -34,19 +34,48 @@ class ReviewViewModel : ViewModel() {
 
     companion object {
         private const val TAG = "ReviewViewModel"
+        private val URL_REGEX = Regex(
+            """https?://[\w\-._~:/?#\[\]@!$&'()*+,;=%]+""",
+            RegexOption.IGNORE_CASE
+        )
     }
 
     private val repository = ReviewRepository()
+    private var lastMode: String = "normal"
 
     private val _uiState = MutableStateFlow<AnalysisUiState>(AnalysisUiState.Idle)
     val uiState: StateFlow<AnalysisUiState> = _uiState.asStateFlow()
 
     /**
-     * Called when a product URL is received from Share Intent.
+     * Extracts and analyzes a product URL pasted manually into the UI.
+     */
+    fun analyzeManualUrl(rawInput: String) {
+        val trimmed = rawInput.trim()
+        val extracted = URL_REGEX.find(trimmed)?.value
+        if (extracted != null) {
+            onUrlReceived(extracted)
+        } else if (trimmed.isNotEmpty()) {
+            _uiState.value = AnalysisUiState.Error(
+                trimmed,
+                "Please enter a valid http/https product link from Flipkart, Amazon, Nykaa, Myntra, or Meesho."
+            )
+        }
+    }
+
+    /**
+     * Return to the idle screen so another product URL can be pasted or shared.
+     */
+    fun resetToIdle() {
+        _uiState.value = AnalysisUiState.Idle
+    }
+
+    /**
+     * Called when a product URL is received from Share Intent or manual entry.
      * Triggers the backend analysis automatically.
      */
     fun onUrlReceived(url: String) {
         Log.d(TAG, "onUrlReceived: $url")
+        lastMode = "normal"
         _uiState.value = AnalysisUiState.Loading(url)
         analyzeProduct(url, "normal")
     }
@@ -62,23 +91,25 @@ class ReviewViewModel : ViewModel() {
             else -> return
         }
         Log.d(TAG, "deepAnalysis: re-analyzing $url in deep mode")
+        lastMode = "deep"
         _uiState.value = AnalysisUiState.Loading(url)
         analyzeProduct(url, "deep")
     }
 
     /**
-     * Retry analysis for the last URL.
+     * Retry analysis for the last URL in the same mode that failed.
      */
     fun retry() {
         val current = _uiState.value
         if (current is AnalysisUiState.Error) {
-            Log.d(TAG, "retry: re-analyzing ${current.url}")
+            Log.d(TAG, "retry: re-analyzing ${current.url} in mode=$lastMode")
             _uiState.value = AnalysisUiState.Loading(current.url)
-            analyzeProduct(current.url, "normal")
+            analyzeProduct(current.url, lastMode)
         }
     }
 
     private fun analyzeProduct(url: String, mode: String = "normal") {
+        lastMode = mode
         viewModelScope.launch {
             val result = repository.analyzeProduct(url, mode)
             result.fold(

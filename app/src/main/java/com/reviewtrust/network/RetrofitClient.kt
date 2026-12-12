@@ -7,32 +7,51 @@ import retrofit2.converter.gson.GsonConverterFactory
 import java.util.concurrent.TimeUnit
 
 /**
- * Singleton that provides the Retrofit instance with OkHttp logging.
+ * Provides Retrofit clients for both the local USB-tunnelled backend
+ * (adb reverse tcp:8000 tcp:8000 -> http://127.0.0.1:8000/)
+ * and the hosted Render cloud backend (https://reviewtrust.onrender.com/).
  */
 object RetrofitClient {
 
-    // Backend URL: Points to your local PC running Uvicorn
-    // If using ADB USB tunnel:  adb reverse tcp:8000 tcp:8000  → use "http://localhost:8000/"
-    // Backend URL: Live Render backend
-    private const val BASE_URL = "https://reviewtrust.onrender.com/"
+    private const val LOCAL_BASE_URL = "http://127.0.0.1:8000/"
+    private const val CLOUD_BASE_URL = "https://reviewtrust.onrender.com/"
 
     private val loggingInterceptor = HttpLoggingInterceptor().apply {
-        level = HttpLoggingInterceptor.Level.BODY
+        level = HttpLoggingInterceptor.Level.BASIC
     }
 
-    private val httpClient = OkHttpClient.Builder()
+    private val localHttpClient = OkHttpClient.Builder()
         .addInterceptor(loggingInterceptor)
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)   // scraping 50+ reviews takes ~30-60 s
+        .connectTimeout(2, TimeUnit.SECONDS)   // fail fast if laptop backend is not connected
+        .readTimeout(180, TimeUnit.SECONDS)    // allow deep analysis on large product pages
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    val instance: ApiService by lazy {
+    private val cloudHttpClient = OkHttpClient.Builder()
+        .addInterceptor(loggingInterceptor)
+        .connectTimeout(120, TimeUnit.SECONDS) // allow Render cold start
+        .readTimeout(180, TimeUnit.SECONDS)    // deep analysis scraping + LIME time
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    val localInstance: ApiService by lazy {
         Retrofit.Builder()
-            .baseUrl(BASE_URL)
-            .client(httpClient)
+            .baseUrl(LOCAL_BASE_URL)
+            .client(localHttpClient)
             .addConverterFactory(GsonConverterFactory.create())
             .build()
             .create(ApiService::class.java)
     }
+
+    val cloudInstance: ApiService by lazy {
+        Retrofit.Builder()
+            .baseUrl(CLOUD_BASE_URL)
+            .client(cloudHttpClient)
+            .addConverterFactory(GsonConverterFactory.create())
+            .build()
+            .create(ApiService::class.java)
+    }
+
+    val instance: ApiService
+        get() = cloudInstance
 }

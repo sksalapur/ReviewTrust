@@ -22,7 +22,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from scraper     import scrape_reviews, _resolve_url
+from scraper     import scrape_reviews, _resolve_url, was_rate_limited
 from model       import predict_reviews
 from trust_score import calculate_trust_score
 from explain     import explain_reviews
@@ -62,7 +62,7 @@ _SHORT_LINK_HOSTS = {"dl.flipkart.com", "amzn.in", "amzn.com"}
 _STRIP_PARAMS_RE = re.compile(
     r'[&?](?:_refId|_appId|param|tracker|cmpid|srcContext|ssid|otracker'
     r'|store|qH|collection-tab-name|lid|fm|iid|ppt|ppn|lsId|lsSource'
-    r'|mc|searchQuery)?=[^&]*', re.IGNORECASE
+    r'|mc|searchQuery)=[^&]*', re.IGNORECASE
 )
 
 def _canonical_url(url: str) -> str:
@@ -127,6 +127,32 @@ def _get_cached(url: str) -> Optional[dict]:
         logger.warning("Cache read error for %s: %s", url, exc)
         path.unlink(missing_ok=True)
     return None
+
+def _raw_cache_path(url: str) -> Path:
+    return _CACHE_DIR / f"{_cache_key(url)}.raw.json"
+
+def _get_raw_cached(url: str) -> list[dict]:
+    path = _raw_cache_path(url)
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if (time.time() - raw.get("ts", 0)) < CACHE_TTL:
+            return raw.get("reviews", [])
+        path.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.warning("Raw cache read error for %s: %s", url, exc)
+    return []
+
+def _set_raw_cache(url: str, reviews: list[dict]) -> None:
+    try:
+        _raw_cache_path(url).write_text(
+            json.dumps({"reviews": reviews, "ts": time.time()}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.warning("Raw cache write error: %s", exc)
+
 
 def _set_cache(url: str, data: dict) -> None:
     path = _cache_path(url)
@@ -219,21 +245,49 @@ def analyze(request: AnalyzeRequest):
 
     # ── Step 1: Scrape ────────────────────────────────────────────────────────
     max_reviews = _NORMAL_MAX_REVIEWS if mode == "normal" else 0
-    reviews = scrape_reviews(url, max_reviews=max_reviews)
+    canon_host = (urlparse(canon).hostname or "").lower()
+    scrape_target = canon if (canon.startswith("http") and canon_host not in _SHORT_LINK_HOSTS) else url
+    reviews = scrape_reviews(scrape_target, max_reviews=max_reviews)
+    rate_limited = was_rate_limited()
     logger.info("   Reviews scraped : %d  (%.1fs)", len(reviews), time.time() - t0)
 
+    # Guarantee Deep mode never returns fewer reviews than a prior Normal run on the same item
+    if mode == "deep":
+        prev_raw = _get_raw_cached(canon)
+        if prev_raw and len(reviews) < len(prev_raw):
+            seen = {r.get("review_text", "")[:150].lower() for r in reviews if r.get("review_text")}
+            merged = list(reviews)
+            for item in prev_raw:
+                key = (item.get("review_text") or "")[:150].lower()
+                if key and key not in seen:
+                    seen.add(key)
+                    merged.append(item)
+            logger.info(
+                "   Merged deep (%d) with cached normal raw reviews (%d) → %d total",
+                len(reviews), len(prev_raw), len(merged),
+            )
+            reviews = merged
+
     if not reviews:
+        if rate_limited:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "The store temporarily rate-limited automated requests (HTTP 429). "
+                    "Please wait 15-30 seconds and tap Retry."
+                ),
+            )
         url_lower = url.lower()
-        if "dl.flipkart.com/s/" in url_lower:
+        if "dl.flipkart.com" in url_lower:
             hint = (
-                " This is a Flipkart app share-link which is protected by "
-                "reCAPTCHA and cannot be scraped directly. "
-                "Open the product in a browser, copy the URL from the address bar "
-                "(flipkart.com/product-name/p/itm...), and share that instead."
+                " Could not extract reviews from this Flipkart app share link "
+                "(blocked by reCAPTCHA or unsupported link format). "
+                "Open the product in a browser, copy the URL (flipkart.com/.../p/itm...), "
+                "and share that instead."
             )
         elif "amzn.in" in url_lower or "amzn.com" in url_lower:
             hint = (
-                " The Amazon short-link may have expired. "
+                " The Amazon short-link may have expired or reviews are gated. "
                 "Share the full product page URL (amazon.in/dp/ASIN) instead."
             )
         else:
@@ -242,6 +296,9 @@ def analyze(request: AnalyzeRequest):
                 "or the URL is not a supported Amazon / Flipkart product page."
             )
         raise HTTPException(status_code=422, detail="Could not scrape reviews." + hint)
+
+    # Persist raw reviews so deep mode can merge with them if throttled later
+    _set_raw_cache(canon, reviews)
 
     # ── Step 2: Predict ───────────────────────────────────────────────────────
     predictions = predict_reviews(reviews)

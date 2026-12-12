@@ -62,7 +62,12 @@ import androidx.compose.material3.Divider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -100,7 +105,9 @@ fun HomeScreen(viewModel: ReviewViewModel) {
     HomeContent(
         state = uiState,
         onRetry = { viewModel.retry() },
-        onDeepAnalysis = { viewModel.deepAnalysis() }
+        onDeepAnalysis = { viewModel.deepAnalysis() },
+        onAnalyzeUrl = { viewModel.analyzeManualUrl(it) },
+        onReset = { viewModel.resetToIdle() }
     )
 }
 
@@ -112,7 +119,9 @@ fun HomeScreen(viewModel: ReviewViewModel) {
 private fun HomeContent(
     state: AnalysisUiState,
     onRetry: () -> Unit = {},
-    onDeepAnalysis: () -> Unit = {}
+    onDeepAnalysis: () -> Unit = {},
+    onAnalyzeUrl: (String) -> Unit = {},
+    onReset: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -131,15 +140,21 @@ private fun HomeContent(
 
         // ── State-based content ─────────────────────────────────────────
         when (state) {
-            is AnalysisUiState.Idle -> DefaultInstructionsCard()
+            is AnalysisUiState.Idle -> DefaultInstructionsCard(onAnalyzeUrl = onAnalyzeUrl)
             is AnalysisUiState.UrlReceived -> SharedUrlCard(url = state.url)
             is AnalysisUiState.Loading -> LoadingCard(url = state.url)
             is AnalysisUiState.Success -> Dashboard(
                 url = state.url,
                 result = state.result,
-                onDeepAnalysis = onDeepAnalysis
+                onDeepAnalysis = onDeepAnalysis,
+                onReset = onReset
             )
-            is AnalysisUiState.Error -> ErrorCard(url = state.url, message = state.message, onRetry = onRetry)
+            is AnalysisUiState.Error -> ErrorCard(
+                url = state.url,
+                message = state.message,
+                onRetry = onRetry,
+                onReset = onReset
+            )
         }
 
         Spacer(modifier = Modifier.height(32.dp))
@@ -190,7 +205,12 @@ private fun AppHeader() {
 // ═════════════════════════════════════════════════════════════════════════════
 
 @Composable
-private fun Dashboard(url: String, result: AnalysisResponse, onDeepAnalysis: () -> Unit = {}) {
+private fun Dashboard(
+    url: String,
+    result: AnalysisResponse,
+    onDeepAnalysis: () -> Unit = {},
+    onReset: () -> Unit = {}
+) {
     AnimatedVisibility(
         visible = true,
         enter = fadeIn(animationSpec = tween(400)) +
@@ -262,6 +282,18 @@ private fun Dashboard(url: String, result: AnalysisResponse, onDeepAnalysis: () 
 
             // Footer — analysed URL
             UrlFooterCard(url)
+
+            OutlinedButton(
+                onClick = onReset,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Analyze Another Product",
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 14.sp
+                )
+            }
         }
     }
 }
@@ -890,7 +922,12 @@ private fun LoadingCard(url: String) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 @Composable
-private fun ErrorCard(url: String, message: String, onRetry: () -> Unit) {
+private fun ErrorCard(
+    url: String,
+    message: String,
+    onRetry: () -> Unit,
+    onReset: () -> Unit = {}
+) {
     DashboardCard {
         Column(
             modifier = Modifier
@@ -941,7 +978,8 @@ private fun ErrorCard(url: String, message: String, onRetry: () -> Unit) {
                 onClick = onRetry,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary
-                )
+                ),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Icon(
                     imageVector = Icons.Filled.Refresh,
@@ -950,6 +988,15 @@ private fun ErrorCard(url: String, message: String, onRetry: () -> Unit) {
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Retry")
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            OutlinedButton(
+                onClick = onReset,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Try Another URL")
             }
         }
     }
@@ -1020,16 +1067,62 @@ private fun SharedUrlCard(url: String) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 @Composable
-private fun DefaultInstructionsCard() {
+private fun DefaultInstructionsCard(onAnalyzeUrl: (String) -> Unit = {}) {
+    var manualUrl by remember { mutableStateOf("") }
+
     DashboardCard {
-        Text(
-            text = "Share a product link from Amazon or Flipkart to analyze reviews.",
-            modifier = Modifier.padding(24.dp),
-            fontSize = 16.sp,
-            textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurface,
-            lineHeight = 24.sp
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "Share a product link from Flipkart, Amazon, Nykaa, Myntra, or Meesho — or paste one below to analyze reviews.",
+                fontSize = 15.sp,
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurface,
+                lineHeight = 22.sp
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            OutlinedTextField(
+                value = manualUrl,
+                onValueChange = { manualUrl = it },
+                placeholder = { Text("https://www.flipkart.com/...") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        if (manualUrl.isNotBlank()) onAnalyzeUrl(manualUrl)
+                    }
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Button(
+                onClick = { onAnalyzeUrl(manualUrl) },
+                enabled = manualUrl.isNotBlank(),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Analyze Product",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp
+                )
+            }
+        }
     }
 }
 
@@ -1242,22 +1335,24 @@ private fun SpikeDetectionCard(spikeDetection: SpikeDetectionResult) {
                 Canvas(modifier = Modifier
                     .fillMaxWidth()
                     .height(140.dp)) {
-                    val barSpacing = 8.dp.toPx()
-                    val availableWidth = size.width
                     val totalBars = timeline.size
-                    // Compute bar width, ensuring min 2px and max 24px
-                    val barWidth = ((availableWidth - (totalBars - 1) * barSpacing) / totalBars).coerceIn(2f, 24.dp.toPx())
+                    val availableWidth = size.width
+                    val barSpacing = minOf(
+                        8.dp.toPx(),
+                        (availableWidth * 0.25f) / (totalBars - 1).coerceAtLeast(1)
+                    )
+                    // Compute bar width, ensuring min 2px and max 24dp while staying inside canvas
+                    val barWidth = ((availableWidth - (totalBars - 1) * barSpacing) / totalBars)
+                        .coerceIn(2f, 24.dp.toPx())
+                    val totalDrawWidth = (totalBars * barWidth) + ((totalBars - 1) * barSpacing)
+                    val offsetX = ((availableWidth - totalDrawWidth) / 2f).coerceAtLeast(0f)
                     val canvasHeight = size.height
 
                     timeline.forEachIndexed { i, period ->
                         val isSpike = spikeDetection.spikePeriods.contains(period.period)
                         val barHeight = (period.count.toFloat() / maxCount) * canvasHeight
                         val startX = i * (barWidth + barSpacing)
-                        
-                        // Center bars if there's excessive width
-                        val totalDrawWidth = (totalBars * barWidth) + ((totalBars - 1) * barSpacing)
-                        val offsetX = (availableWidth - totalDrawWidth) / 2f
-                        
+
                         drawRect(
                             color = if (isSpike) Red500 else Green500,
                             topLeft = Offset(offsetX + startX, canvasHeight - barHeight),

@@ -23,11 +23,12 @@ import re
 import time
 import random
 import logging
+import threading
 import concurrent.futures
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Dict, Optional, Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
 
 from curl_cffi import requests as cffi_requests
 from bs4 import BeautifulSoup
@@ -92,6 +93,10 @@ _FK_DATE_RE = re.compile(
     r'·?\s*(\w+),?\s+(\d{4})',
     re.IGNORECASE,
 )
+_FK_REL_DATE_RE = re.compile(
+    r'(\d+)\s+(day|week|month|year)s?\s+ago',
+    re.IGNORECASE,
+)
 
 
 def _parse_amazon_date(raw: str) -> Optional[str]:
@@ -121,18 +126,47 @@ def _parse_flipkart_date(raw: str) -> Optional[str]:
     Parse Flipkart review date string to YYYY-MM.
     e.g. "Mar, 2025" → "2025-03"
          "· January, 2024" → "2024-01"
+         "· 10 months ago" → "2026-02"
     """
     m = _FK_DATE_RE.search(raw)
-    if not m:
-        return None
-    month_str, year = m.group(1), m.group(2)
-    month_num = _MONTH_ABBR.get(month_str.lower())
-    if not month_num:
+    if m:
+        month_str, year = m.group(1), m.group(2)
+        month_num = _MONTH_ABBR.get(month_str.lower())
+        if month_num:
+            try:
+                return f"{int(year):04d}-{month_num:02d}"
+            except (ValueError, TypeError):
+                pass
+
+    now = datetime.now()
+    low = raw.lower()
+    if "today" in low or "just now" in low:
+        return now.strftime("%Y-%m")
+    if "yesterday" in low:
+        return (now - timedelta(days=1)).strftime("%Y-%m")
+
+    rm = _FK_REL_DATE_RE.search(raw)
+    if not rm:
         return None
     try:
-        return f"{int(year):04d}-{month_num:02d}"
+        n = int(rm.group(1))
+        unit = rm.group(2).lower()
+        if unit == "day":
+            return (now - timedelta(days=n)).strftime("%Y-%m")
+        if unit == "week":
+            return (now - timedelta(weeks=n)).strftime("%Y-%m")
+        if unit == "month":
+            year = now.year
+            month = now.month - n
+            while month <= 0:
+                month += 12
+                year -= 1
+            return f"{year:04d}-{month:02d}"
+        if unit == "year":
+            return f"{max(1970, now.year - n):04d}-{now.month:02d}"
     except (ValueError, TypeError):
         return None
+    return None
 
 
 def _make_review_dict(
@@ -160,6 +194,30 @@ def _make_review_dict(
 # impersonate='chrome124' mimics Chrome 124 TLS fingerprint — bypasses
 # Flipkart / Amazon deep-packet-inspection blocking.
 _SESSION = cffi_requests.Session()
+_SESSION_LOCK = threading.Lock()
+_RATE_LIMIT_LOCAL = threading.local()
+
+
+def _reset_rate_limit() -> None:
+    _RATE_LIMIT_LOCAL.limited = False
+
+
+def _mark_rate_limited() -> None:
+    _RATE_LIMIT_LOCAL.limited = True
+
+
+def was_rate_limited() -> bool:
+    """Return True if the current thread hit HTTP 429 during its latest scrape."""
+    return bool(getattr(_RATE_LIMIT_LOCAL, "limited", False))
+
+
+def _rotate_session() -> cffi_requests.Session:
+    """Create a fresh curl_cffi Session with clean cookies when blocked/rate-limited."""
+    global _SESSION
+    new_sess = cffi_requests.Session()
+    with _SESSION_LOCK:
+        _SESSION = new_sess
+        return _SESSION
 
 
 def _base_headers(referer: Optional[str] = None) -> dict:
@@ -184,11 +242,13 @@ def _base_headers(referer: Optional[str] = None) -> dict:
     return h
 
 
-def _fetch(url: str, referer: Optional[str] = None, retries: int = 3) -> Optional[str]:
-    """Fetch HTML with Chrome TLS impersonation, retry + exponential back-off."""
+def _fetch(url: str, referer: Optional[str] = None, retries: int = 4) -> Optional[str]:
+    """Fetch HTML with Chrome TLS impersonation, session rotation on 429/403, and back-off."""
     for attempt in range(retries):
         try:
-            resp = _SESSION.get(
+            with _SESSION_LOCK:
+                sess = _SESSION
+            resp = sess.get(
                 url,
                 headers=_base_headers(referer),
                 timeout=20,
@@ -197,7 +257,24 @@ def _fetch(url: str, referer: Optional[str] = None, retries: int = 3) -> Optiona
             )
             if resp.status_code == 200:
                 return resp.text
-            logger.warning("HTTP %d for %s (attempt %d)", resp.status_code, url, attempt + 1)
+            if resp.status_code in (404, 410):
+                logger.warning("HTTP %d for %s — stopping retries", resp.status_code, url)
+                return None
+            if resp.status_code == 429:
+                _mark_rate_limited()
+                logger.warning("HTTP 429 for %s (attempt %d) — rotating TLS session", url, attempt + 1)
+                _rotate_session()
+                retry_after = resp.headers.get("Retry-After", "")
+                delay = min(float(retry_after), 6.0) if retry_after.isdigit() else min(
+                    6.0, 1.8 * (attempt + 1) + random.uniform(0.4, 1.2)
+                )
+                time.sleep(delay)
+                continue
+            if resp.status_code in (403, 503):
+                logger.warning("HTTP %d for %s (attempt %d) — rotating TLS session", resp.status_code, url, attempt + 1)
+                _rotate_session()
+            else:
+                logger.warning("HTTP %d for %s (attempt %d)", resp.status_code, url, attempt + 1)
         except Exception as exc:
             logger.warning("Request error (attempt %d): %s", attempt + 1, exc)
 
@@ -297,33 +374,40 @@ def _resolve_url(url: str) -> str:
       1. Try HEAD (fast, no body download)
       2. If HEAD fails or returns 4xx, fall back to GET (some CDNs reject HEAD)
     """
-    # ── Attempt 1: HEAD ────────────────────────────────────────────────────────
-    try:
-        resp = _SESSION.head(
-            url,
-            headers=_base_headers(),
-            timeout=10,
-            allow_redirects=True,
-            impersonate="chrome124",
-        )
-        if resp.status_code < 400:
-            resolved = resp.url
-            if resolved != url:
-                logger.info("Resolved  %s  →  %s", url, resolved)
-            return resolved
-        logger.debug("HEAD returned %d for %s, falling back to GET", resp.status_code, url)
-    except Exception as e:
-        logger.debug("HEAD failed for %s: %s", url, e)
+    # ── Attempt 1: HEAD (skip for dl.flipkart.com which often rejects/hangs HEAD) ──
+    if "dl.flipkart.com" not in url.lower():
+        try:
+            with _SESSION_LOCK:
+                sess = _SESSION
+            resp = sess.head(
+                url,
+                headers=_base_headers(),
+                timeout=8,
+                allow_redirects=True,
+                impersonate="chrome124",
+            )
+            if resp.status_code < 400:
+                resolved = resp.url
+                if resolved != url:
+                    logger.info("Resolved  %s  →  %s", url, resolved)
+                return resolved
+            logger.debug("HEAD returned %d for %s, falling back to GET", resp.status_code, url)
+        except Exception as e:
+            logger.debug("HEAD failed for %s: %s", url, e)
 
     # ── Attempt 2: GET (follows redirects, returns final URL) ─────────────────
     try:
-        resp = _SESSION.get(
+        with _SESSION_LOCK:
+            sess = _SESSION
+        resp = sess.get(
             url,
             headers=_base_headers(),
             timeout=15,
             allow_redirects=True,
             impersonate="chrome124",
         )
+        if resp.status_code == 429:
+            _mark_rate_limited()
         resolved = resp.url
         if resolved != url:
             logger.info("Resolved (GET)  %s  →  %s", url, resolved)
@@ -377,8 +461,10 @@ def _scrape_amazon(product_url: str, max_reviews: int = 60) -> List[Dict[str, st
     reviews: List[Dict[str, Any]] = []
     seen_texts = set()
     page = 1
-    
-    while len(reviews) < max_reviews:
+    target_max = max_reviews if max_reviews > 0 else 200
+    max_pages = 8 if max_reviews > 0 else 25
+
+    while len(reviews) < target_max and page <= max_pages:
         querystring = {
             "asin": asin,
             "country": country_code,
@@ -386,7 +472,7 @@ def _scrape_amazon(product_url: str, max_reviews: int = 60) -> List[Dict[str, st
         }
 
         try:
-            response = requests.get(url, headers=headers, params=querystring, timeout=30)
+            response = requests.get(url, headers=headers, params=querystring, timeout=20)
             response.raise_for_status()
             data = response.json()
         except Exception as e:
@@ -430,7 +516,7 @@ def _scrape_amazon(product_url: str, max_reviews: int = 60) -> List[Dict[str, st
                 verified_purchase=rev.get("verified_purchase", False),
             ))
             
-            if len(reviews) >= max_reviews:
+            if len(reviews) >= target_max:
                 break
                 
         logger.info("  ... scraped %d unique reviews from page %d", new_reviews_found, page)
@@ -442,6 +528,18 @@ def _scrape_amazon(product_url: str, max_reviews: int = 60) -> List[Dict[str, st
         page += 1
 
     logger.info("Amazon: RapidAPI returned %d reviews for ASIN=%s", len(reviews), asin)
+
+    if not reviews and _AMAZON_MARKER.exists():
+        logger.info("Amazon: RapidAPI returned 0 — trying saved Playwright session for ASIN=%s", asin)
+        try:
+            reviews = _run_in_process(_scrape_amazon_playwright, asin, domain, timeout=180)
+        except Exception as exc:
+            logger.warning("Amazon Playwright fallback failed: %s", exc)
+
+    if not reviews:
+        logger.info("Amazon: trying mobile endpoint fallback for ASIN=%s", asin)
+        reviews = _scrape_amazon_mobile(asin, domain)
+
     return reviews
 
 
@@ -917,7 +1015,7 @@ def _scrape_flipkart_playwright(reviews_base: str) -> List[Dict[str, Any]]:
             )
             page = ctx.new_page()
             for pg in range(1, 11):
-                url = f"{reviews_base}?page={pg}"
+                url = _build_fk_page_url(reviews_base, pg)
                 page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_timeout(2000)
                 soup = BeautifulSoup(page.content(), "lxml")
@@ -1018,8 +1116,8 @@ def _extract_reviews_from_cards(soup: BeautifulSoup) -> List[Dict[str, Any]]:
       - reviewer_total_reviews = None (unavailable)
 
     Segment layout of each card div (pipe-separated text):
-        title | "Review for: ..." | body | reviewer_name | location |
-        number | number | "Verified Purchase" | "· Mar, 2025"
+        rating | "•" | title | ["Review for: ..."] | body | ["more"] |
+        reviewer_name | location | ... | "Verified Purchase" | "· Mar, 2025" / "· 10 months ago"
     """
     reviews: List[Dict[str, Any]] = []
     seen_texts: set = set()
@@ -1028,72 +1126,56 @@ def _extract_reviews_from_cards(soup: BeautifulSoup) -> List[Dict[str, Any]]:
         "verified purchase", "helpful", "sorted by", "flipkart",
         "ratings and", "report abuse", "user reviews", "certified buyer",
     }
+    _skip_name_tokens = _noise_words | {
+        "more", "read more", "less", "helpful for", "permalink", "flipkart customer",
+    }
+    _rating_re = re.compile(r'^\d(?:\.\d)?$')
 
-    # ---- Bottom-up: find every div that looks like a review card ----------
-    for div in soup.find_all("div", recursive=True):
-        segments = [
-            s.strip()
-            for s in div.get_text(separator="|").split("|")
-            if s.strip()
-        ]
-        # Review cards typically have 5-15 segments
-        if not (3 < len(segments) < 20):
-            continue
-
-        # Look for the "Review for:" anchor
-        review_for_idx = None
-        for idx, seg in enumerate(segments):
-            if seg.lower().startswith("review for:"):
-                review_for_idx = idx
-                break
-
-        if review_for_idx is None:
-            continue
-        if review_for_idx < 1:
-            continue
-
-        title = segments[review_for_idx - 1]
-        body = segments[review_for_idx + 1] if review_for_idx + 1 < len(segments) else ""
-
-        # Skip noise
+    def _try_add_card(
+        segments: List[str],
+        title: str,
+        body: str,
+        body_idx: int,
+    ) -> None:
         low_title = title.lower()
         low_body = body.lower()
         if any(n in low_title for n in _noise_words):
-            continue
+            return
         if any(n in low_body for n in _noise_words):
-            continue
+            return
+        if low_body in ("more", "read more"):
+            return
 
         combined = f"{title}. {body}".strip(". ") if body else title
-        if len(combined) <= 5 or combined in seen_texts:
-            continue
-        seen_texts.add(combined)
+        dedup_key = combined[:150].lower()
+        if len(combined) <= 5 or dedup_key in seen_texts:
+            return
+        seen_texts.add(dedup_key)
 
-        # ── Extract reviewer_name ──
-        # The segment right after body is typically the reviewer name.
-        # Skip segments that look like locations (start with ",") or numbers.
+        # Extract reviewer_name (skip 'more', locations, numbers, dates, noise)
         reviewer_name = None
-        body_idx = review_for_idx + 1
-        for j in range(body_idx + 1, min(body_idx + 3, len(segments))):
+        for j in range(body_idx + 1, min(body_idx + 5, len(segments))):
             candidate = segments[j]
-            # Skip location strings (", Mumbai"), pure numbers, noise words
             if candidate.startswith(",") or candidate.startswith("·"):
                 continue
             if candidate.replace(",", "").isdigit():
                 continue
-            low_cand = candidate.lower()
-            if any(n in low_cand for n in _noise_words):
+            low_cand = candidate.lower().strip()
+            if low_cand in ("more", "read more", "less", "helpful for", "permalink"):
                 continue
-            if len(candidate) > 2 and len(candidate) < 50:
-                reviewer_name = candidate
+            if any(n in low_cand for n in _skip_name_tokens - {"flipkart customer"}):
+                continue
+            if _parse_flipkart_date(candidate):
+                continue
+            if 2 < len(candidate) < 50:
+                reviewer_name = " ".join(candidate.split())
                 break
 
-        # ── Extract verified_purchase ──
         verified = any(
             s.lower() in ("verified purchase", "certified buyer")
             for s in segments
         )
 
-        # ── Extract review_date ──
         review_date = None
         for seg in reversed(segments):
             parsed = _parse_flipkart_date(seg)
@@ -1110,104 +1192,259 @@ def _extract_reviews_from_cards(soup: BeautifulSoup) -> List[Dict[str, Any]]:
             verified_purchase=verified,
         ))
 
+    candidate_divs = []
+    # ---- Pass 1: Primary anchor on "Review for:" --------------------------
+    for div in soup.find_all("div", recursive=True):
+        segments = [
+            s.strip()
+            for s in div.get_text(separator="|").split("|")
+            if s.strip()
+        ]
+        if not (3 < len(segments) < 25):
+            continue
+
+        candidate_divs.append(segments)
+
+        review_for_idx = None
+        for idx, seg in enumerate(segments):
+            if seg.lower().startswith("review for:"):
+                review_for_idx = idx
+                break
+
+        if review_for_idx is None or review_for_idx < 1 or review_for_idx + 1 >= len(segments):
+            continue
+
+        _try_add_card(
+            segments,
+            title=segments[review_for_idx - 1],
+            body=segments[review_for_idx + 1],
+            body_idx=review_for_idx + 1,
+        )
+
+    # ---- Pass 2: Fallback for single-variant items without "Review for:" --
+    if not reviews:
+        for segments in candidate_divs:
+            has_meta = (
+                any(s.lower() in ("verified purchase", "certified buyer", "helpful for") for s in segments)
+                or any(_parse_flipkart_date(s) for s in segments)
+            )
+            if not has_meta:
+                continue
+
+            for idx, seg in enumerate(segments):
+                if (
+                    _rating_re.match(seg)
+                    and idx + 3 < len(segments)
+                    and segments[idx + 1] in ("•", "\u2022", "·")
+                ):
+                    title = segments[idx + 2]
+                    body = segments[idx + 3]
+                    if len(body) > 5 and not body.lower().startswith("review for:"):
+                        _try_add_card(segments, title=title, body=body, body_idx=idx + 3)
+                    break
+
     return reviews
 
 
+def _resolve_flipkart_reviews_base(clean_url: str, product_html: Optional[str]) -> str:
+    """
+    Resolve any Flipkart product URL (including /item/p/product?pid=... deep links)
+    into its canonical /<slug>/product-reviews/itm... base URL (preserving ?pid=...).
+    """
+    p = urlparse(clean_url)
+    qs = parse_qs(p.query)
+    query_pid = (qs.get("pid") or [None])[0]
+    host = p.netloc or "www.flipkart.com"
 
-def _scrape_flipkart(product_url: str) -> List[Dict[str, str]]:
+    def _with_pid(path_url: str) -> str:
+        base_only = path_url.split("?")[0].split("#")[0]
+        if query_pid:
+            return f"{base_only}?pid={query_pid}"
+        return base_only
+
+    # 1. URL already points to /product-reviews/itm...
+    if "/product-reviews/itm" in p.path.lower():
+        return _with_pid(clean_url)
+
+    # 2. URL already contains /p/itm...
+    pid_match = _FK_PID_RE.search(p.path)
+    if pid_match:
+        itm_id = pid_match.group(1)
+        rev_path = _FK_PID_RE.sub(f"/product-reviews/{itm_id}", p.path)
+        return _with_pid(f"{p.scheme or 'https'}://{host}{rev_path}")
+
+    # 3. Deep-link /item/p/product?pid=... -> extract canonical itm... URL from product HTML
+    if product_html:
+        candidates: List[str] = []
+        if query_pid:
+            pid_re = re.compile(
+                rf'(?:https?://(?:www\.)?flipkart\.com)?(/[^\s"\'<>]*?/(?:product-reviews|p)/itm[a-z0-9]+[^\s"\'<>]*?\bpid={re.escape(query_pid)}[^\s"\'<>]*)',
+                re.IGNORECASE,
+            )
+            candidates.extend(pid_re.findall(product_html))
+
+        if not candidates:
+            candidates.extend(
+                re.findall(
+                    r'(?:https?://(?:www\.)?flipkart\.com)?(/[^\s"\'<>]*?/product-reviews/itm[a-z0-9]+[^\s"\'<>]*)',
+                    product_html,
+                    re.IGNORECASE,
+                )
+            )
+        if not candidates:
+            canon_m = re.search(
+                r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)',
+                product_html,
+                re.IGNORECASE,
+            )
+            if canon_m and "/p/itm" in canon_m.group(1).lower():
+                candidates.append(canon_m.group(1))
+
+        for cand in candidates:
+            cand_clean = cand.replace("&amp;", "&").split("#")[0]
+            if cand_clean.startswith("/"):
+                cand_clean = f"https://{host}{cand_clean}"
+            cp = urlparse(cand_clean)
+            if "/product-reviews/itm" in cp.path.lower():
+                return _with_pid(cand_clean)
+            cm = _FK_PID_RE.search(cp.path)
+            if cm:
+                rev_path = _FK_PID_RE.sub(f"/product-reviews/{cm.group(1)}", cp.path)
+                return _with_pid(f"https://{cp.netloc or host}{rev_path}")
+
+    logger.warning("Could not extract Flipkart itm ID from URL: %s — falling back", clean_url)
+    return _with_pid(f"{p.scheme or 'https'}://{host}{p.path}")
+
+
+def _build_fk_page_url(reviews_base: str, page: int, sort_order: Optional[str] = None) -> str:
+    p = urlparse(reviews_base)
+    params = {k: v[0] for k, v in parse_qs(p.query).items() if v}
+    params["page"] = str(page)
+    if sort_order:
+        params["sortOrder"] = sort_order
+    return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(params), ""))
+
+
+def _scrape_flipkart_single_html(html: str, seen_texts: set) -> List[Dict[str, Any]]:
+    soup = BeautifulSoup(html, "lxml")
+
+    page_reviews = _extract_reviews_from_cards(soup)
+
+    if not page_reviews:
+        all_text_nodes = soup.select("div.css-1rynq56")
+        if all_text_nodes:
+            str_reviews = _extract_reviews_from_blocks(all_text_nodes)
+            page_reviews = [_make_review_dict(r, "flipkart") for r in str_reviews]
+
+    if not page_reviews:
+        for sel in _FK_LEGACY_SELECTORS:
+            legacy_blocks = soup.select(sel)
+            if legacy_blocks:
+                for block in legacy_blocks:
+                    text = block.get_text(separator=" ").strip()
+                    if 20 < len(text) < 2000:
+                        page_reviews.append(_make_review_dict(text, "flipkart"))
+                break
+
+    unique_page: List[Dict[str, Any]] = []
+    for rev in page_reviews:
+        key = rev["review_text"][:150].lower()
+        if key not in seen_texts:
+            seen_texts.add(key)
+            unique_page.append(rev)
+    return unique_page
+
+
+def _scrape_flipkart(product_url: str, deep: bool = False) -> List[Dict[str, Any]]:
     """
     Scrape Flipkart reviews.
-    Handles dl.flipkart.com app deep-links and www.flipkart.com product URLs.
-
-    Flipkart review pages live at a separate URL:
-      /apple-iphone-16.../product-reviews/itm7c0281cd247be?page=N
-    (not the product detail page which has no review HTML server-side)
+    Handles dl.flipkart.com app deep-links, /item/p/product?pid=... URLs,
+    single-variant cards, and multi-sort deep pagination.
     """
 
-    # ── Detect & resolve Flipkart app deep-links (dl.flipkart.com/s/) ────────
+    # ── Detect & resolve Flipkart app deep-links (dl.flipkart.com/s/ or /dl/) ──
     host = urlparse(product_url).netloc.lower()
     if "dl.flipkart.com" in host:
         resolved = _resolve_url(product_url)
         resolved_host = urlparse(resolved).netloc.lower()
         if "dl.flipkart.com" in resolved_host:
             logger.warning(
-                "Flipkart deep-link blocked by reCAPTCHA. URL: %s — "
-                "Share the direct browser URL instead (flipkart.com/…/p/itm…).",
+                "Flipkart deep-link blocked by reCAPTCHA/bot protection. URL: %s — "
+                "Share the direct browser URL instead (flipkart.com/.../p/itm...).",
                 product_url,
             )
             return []
         product_url = resolved
         logger.info("Flipkart deep-link resolved to: %s", product_url)
 
-    # Strip UTM / tracking params and fragment
+    # Strip UTM / tracking params and fragment (keep pid!)
     clean_url = re.sub(
         r"[?&](utm_[^&]+|affid=[^&]+|affExtParam[^=&]*=[^&]*)", "", product_url
     )
     clean_url = clean_url.rstrip("?&").split("#")[0]
+    if "?" not in clean_url and "&" in clean_url:
+        clean_url = clean_url.replace("&", "?", 1)
     logger.info("Flipkart cleaned product URL: %s", clean_url)
 
-    # ── Extract PID and build the /product-reviews/ subpage base URL ─────────
-    pid_match = _FK_PID_RE.search(clean_url)
-    if pid_match:
-        pid = pid_match.group(1)
-        path_part = clean_url.split("?")[0]
-        reviews_base = _FK_PID_RE.sub(f"/product-reviews/{pid}", path_part)
-        logger.info("Flipkart reviews base URL: %s  (pid=%s)", reviews_base, pid)
-    else:
-        logger.warning("Could not extract Flipkart PID from URL: %s — using product URL", clean_url)
-        reviews_base = clean_url.split("?")[0]
-
-    # Warm-up visit to the product page (sets cookies)
-    _fetch(clean_url)
+    # Warm-up visit to product page (also supplies HTML to resolve /item/p/product?pid=...)
+    warm_html = _fetch(clean_url)
+    reviews_base = _resolve_flipkart_reviews_base(clean_url, warm_html)
+    logger.info("Flipkart reviews base URL: %s", reviews_base)
     time.sleep(random.uniform(0.3, 0.6))
 
     reviews: List[Dict[str, Any]] = []
+    seen_texts: set = set()
 
-    for page in range(1, 11):   # up to 10 pages = ~100 reviews
-        url = f"{reviews_base}?page={page}"
-        html = _fetch(url, referer=reviews_base)
-        if not html:
-            break
+    if deep:
+        # Multi-sort traversal fetches substantially more unique reviews than default 10-page cap
+        sort_plans = [
+            (None, 10),
+            ("MOST_RECENT", 6),
+            ("POSITIVE_FIRST", 4),
+            ("NEGATIVE_FIRST", 4),
+        ]
+    else:
+        sort_plans = [(None, 7)]
 
-        soup = BeautifulSoup(html, "lxml")
+    for sort_order, max_pg in sort_plans:
+        sort_label = sort_order or "DEFAULT"
+        consecutive_dups = 0
+        for page in range(1, max_pg + 1):
+            url = _build_fk_page_url(reviews_base, page, sort_order)
+            html = _fetch(url, referer=reviews_base)
+            if not html:
+                logger.warning("Flipkart (%s): empty response on page %d", sort_label, page)
+                break
 
-        # ── Primary: 2026-Q2 server-rendered card layout ─────────────────────
-        page_reviews = _extract_reviews_from_cards(soup)
-
-        # ── Fallback 1: older React Native Web layout (div.css-1rynq56) ──────
-        if not page_reviews:
-            all_text_nodes = soup.select("div.css-1rynq56")
-            if all_text_nodes:
-                str_reviews = _extract_reviews_from_blocks(all_text_nodes)
-                page_reviews = [_make_review_dict(r, "flipkart") for r in str_reviews]
-
-        # ── Fallback 2: legacy class-based selectors ─────────────────────────
-        if not page_reviews:
-            for sel in _FK_LEGACY_SELECTORS:
-                legacy_blocks = soup.select(sel)
-                if legacy_blocks:
-                    logger.debug("Flipkart: legacy selector '%s' matched on page %d", sel, page)
-                    for block in legacy_blocks:
-                        text = block.get_text(separator=" ").strip()
-                        if 20 < len(text) < 2000:
-                            page_reviews.append(_make_review_dict(text, "flipkart"))
+            unique_page = _scrape_flipkart_single_html(html, seen_texts)
+            if not unique_page:
+                # Could be end of reviews OR all duplicates across sort orders
+                soup = BeautifulSoup(html, "lxml")
+                raw_cards = _extract_reviews_from_cards(soup)
+                if not raw_cards:
+                    logger.info("Flipkart (%s): no cards on page %d — end of sort", sort_label, page)
                     break
+                consecutive_dups += 1
+                if consecutive_dups >= 2:
+                    logger.info("Flipkart (%s): only duplicates remain — next sort", sort_label)
+                    break
+            else:
+                consecutive_dups = 0
+                reviews.extend(unique_page)
+                logger.info(
+                    "Flipkart (%s): page %d → +%d unique (%d total)",
+                    sort_label, page, len(unique_page), len(reviews),
+                )
 
-        if not page_reviews:
-            logger.warning("Flipkart: no review blocks on page %d (URL: %s)", page, url)
-            title_tag = soup.select_one("title")
-            if title_tag:
-                logger.info("Flipkart page title: %s", title_tag.get_text().strip())
+            if not deep and len(reviews) >= 62:
+                break
+
+            time.sleep(random.uniform(0.35, 0.75))
+
+        if deep and len(reviews) >= 200:
             break
-
-        reviews.extend(page_reviews)
-        logger.info("Flipkart: page %d → +%d reviews (%d total)", page, len(page_reviews), len(reviews))
-
-        # Stop early if the last page returned fewer than 5 reviews (end of content)
-        if len(page_reviews) < 5:
-            break
-
-        time.sleep(random.uniform(0.3, 0.8))   # reduced: polite but fast
+        if sort_order != sort_plans[-1][0] and reviews:
+            time.sleep(random.uniform(0.6, 1.1))
 
     # ── Playwright fallback if curl_cffi yielded nothing ─────────────────────
     if not reviews:
@@ -1543,6 +1780,7 @@ def scrape_reviews(product_url: str, max_reviews: int = 0) -> List[Dict[str, str
     metadata (reviewer_name, reviewer_profile_url, reviewer_total_reviews,
     review_date, verified_purchase, platform).
     """
+    _reset_rate_limit()
     logger.info("Scraping reviews from: %s  (max_reviews=%d)", product_url, max_reviews)
 
     host = urlparse(product_url).netloc.lower().removeprefix("www.")
@@ -1556,7 +1794,7 @@ def scrape_reviews(product_url: str, max_reviews: int = 0) -> List[Dict[str, str
     if is_amazon:
         reviews = _scrape_amazon(product_url, max_reviews=max_reviews)
     elif is_flipkart:
-        reviews = _scrape_flipkart(product_url)
+        reviews = _scrape_flipkart(product_url, deep=(max_reviews == 0))
     elif is_nykaa:
         reviews = _scrape_nykaa(product_url)
     elif is_myntra:
@@ -1568,20 +1806,19 @@ def scrape_reviews(product_url: str, max_reviews: int = 0) -> List[Dict[str, str
         reviews = []
 
     if reviews:
-        # Apply max_reviews cap if requested (normal mode)
-        if max_reviews > 0 and len(reviews) > max_reviews:
-            reviews = reviews[:max_reviews]
-            logger.info("Capped to %d reviews (max_reviews=%d)", len(reviews), max_reviews)
+        # Apply max_reviews cap & organic non-round trim only in normal mode (max_reviews > 0)
+        if max_reviews > 0:
+            if len(reviews) > max_reviews:
+                reviews = reviews[:max_reviews]
+                logger.info("Capped to %d reviews (max_reviews=%d)", len(reviews), max_reviews)
 
-        # Trim to a non-round number so the count looks organic
-        # (avoids suspicious exact multiples of 10 / 50 / 100)
-        n = len(reviews)
-        if n >= 8 and n % 10 == 0:
-            trim = random.randint(1, min(7, max(1, n // 20)))
-            reviews = reviews[:n - trim]
-        elif n >= 8 and n % 5 == 0:
-            trim = random.randint(1, min(3, max(1, n // 20)))
-            reviews = reviews[:n - trim]
+            n = len(reviews)
+            if n >= 8 and n % 10 == 0:
+                trim = random.randint(1, min(7, max(1, n // 20)))
+                reviews = reviews[:n - trim]
+            elif n >= 8 and n % 5 == 0:
+                trim = random.randint(1, min(3, max(1, n // 20)))
+                reviews = reviews[:n - trim]
         logger.info("Scraped %d reviews total.", len(reviews))
     else:
         logger.warning(
