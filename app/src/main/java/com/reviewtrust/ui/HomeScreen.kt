@@ -42,9 +42,11 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import kotlinx.coroutines.delay
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -142,7 +144,7 @@ private fun HomeContent(
         when (state) {
             is AnalysisUiState.Idle -> DefaultInstructionsCard(onAnalyzeUrl = onAnalyzeUrl)
             is AnalysisUiState.UrlReceived -> SharedUrlCard(url = state.url)
-            is AnalysisUiState.Loading -> LoadingCard(url = state.url)
+            is AnalysisUiState.Loading -> LoadingCard(url = state.url, isDeep = state.isDeep)
             is AnalysisUiState.Success -> Dashboard(
                 url = state.url,
                 result = state.result,
@@ -866,11 +868,79 @@ private fun StatItem(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-//  Loading Card
+//  Loading Card (Multi-step progress indicator)
 // ═════════════════════════════════════════════════════════════════════════════
 
+private data class AnalysisStepItem(
+    val title: String,
+    val subtitle: String,
+    val durationMs: Long
+)
+
 @Composable
-private fun LoadingCard(url: String) {
+private fun LoadingCard(url: String, isDeep: Boolean = false) {
+    val steps = remember(isDeep) {
+        val mult = if (isDeep) 2L else 1L
+        listOf(
+            AnalysisStepItem(
+                title = "Sending link to backend",
+                subtitle = "Connecting & resolving product URL",
+                durationMs = 1500L
+            ),
+            AnalysisStepItem(
+                title = "Scraping product reviews",
+                subtitle = if (isDeep) "Fetching multi-sort review pages" else "Collecting verified customer reviews",
+                durationMs = 2600L * mult
+            ),
+            AnalysisStepItem(
+                title = "Classifying & sentiment analysis",
+                subtitle = "Running ML fake-review model & VADER sentiment",
+                durationMs = 2000L * mult
+            ),
+            AnalysisStepItem(
+                title = "Analyzing review spikes & credibility",
+                subtitle = "Checking timeline bursts & buyer verification",
+                durationMs = 1800L * mult
+            ),
+            AnalysisStepItem(
+                title = "Categorizing results & getting insights",
+                subtitle = "Preparing explanations & final trust score...",
+                durationMs = 0L // stays active until backend responds
+            )
+        )
+    }
+
+    var currentStep by remember(url, isDeep) { mutableStateOf(0) }
+    var elapsedSeconds by remember(url, isDeep) { mutableStateOf(0) }
+
+    LaunchedEffect(url, isDeep) {
+        while (true) {
+            delay(1000L)
+            elapsedSeconds += 1
+        }
+    }
+
+    LaunchedEffect(url, isDeep) {
+        currentStep = 0
+        for (i in 0 until steps.lastIndex) {
+            delay(steps[i].durationMs)
+            currentStep = i + 1
+        }
+    }
+
+    val targetProgress = when (currentStep) {
+        0 -> 0.14f
+        1 -> 0.36f
+        2 -> 0.58f
+        3 -> 0.78f
+        else -> 0.92f
+    }
+    val animatedProgress by animateFloatAsState(
+        targetValue = targetProgress,
+        animationSpec = tween(durationMillis = 700),
+        label = "stepProgress"
+    )
+
     DashboardCard {
         Column(
             modifier = Modifier
@@ -879,25 +949,25 @@ private fun LoadingCard(url: String) {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             CircularProgressIndicator(
-                modifier = Modifier.size(48.dp),
+                modifier = Modifier.size(44.dp),
                 color = MaterialTheme.colorScheme.primary,
                 strokeWidth = 4.dp
             )
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = "Analyzing reviews…",
+                text = if (isDeep) "Running Deep Analysis..." else "Analyzing reviews...",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface
             )
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             Text(
                 text = url,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -907,12 +977,100 @@ private fun LoadingCard(url: String) {
             Spacer(modifier = Modifier.height(16.dp))
 
             LinearProgressIndicator(
+                progress = { animatedProgress },
                 modifier = Modifier
                     .fillMaxWidth()
+                    .height(8.dp)
                     .clip(RoundedCornerShape(4.dp)),
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.primaryContainer
             )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Step ${currentStep + 1} of ${steps.size}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "${elapsedSeconds}s elapsed",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                steps.forEachIndexed { index, step ->
+                    val isDone = index < currentStep
+                    val isActive = index == currentStep
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier.size(22.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            when {
+                                isDone -> Icon(
+                                    imageVector = Icons.Filled.CheckCircle,
+                                    contentDescription = "Completed",
+                                    tint = Green500,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                isActive -> CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    strokeWidth = 2.5.dp
+                                )
+                                else -> Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .border(
+                                            width = 1.5.dp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                            shape = CircleShape
+                                        )
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(12.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = step.title,
+                                fontSize = 14.sp,
+                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                                color = when {
+                                    isActive -> MaterialTheme.colorScheme.primary
+                                    isDone -> MaterialTheme.colorScheme.onSurface
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                                }
+                            )
+                            if (isActive) {
+                                Text(
+                                    text = step.subtitle,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

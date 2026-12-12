@@ -21,7 +21,7 @@ sealed class AnalysisUiState {
     data class UrlReceived(val url: String) : AnalysisUiState()
 
     /** API call in progress. */
-    data class Loading(val url: String) : AnalysisUiState()
+    data class Loading(val url: String, val isDeep: Boolean = false) : AnalysisUiState()
 
     /** Analysis completed successfully. */
     data class Success(val url: String, val result: AnalysisResponse) : AnalysisUiState()
@@ -92,7 +92,7 @@ class ReviewViewModel : ViewModel() {
         }
         Log.d(TAG, "deepAnalysis: re-analyzing $url in deep mode")
         lastMode = "deep"
-        _uiState.value = AnalysisUiState.Loading(url)
+        _uiState.value = AnalysisUiState.Loading(url, isDeep = true)
         analyzeProduct(url, "deep")
     }
 
@@ -103,7 +103,7 @@ class ReviewViewModel : ViewModel() {
         val current = _uiState.value
         if (current is AnalysisUiState.Error) {
             Log.d(TAG, "retry: re-analyzing ${current.url} in mode=$lastMode")
-            _uiState.value = AnalysisUiState.Loading(current.url)
+            _uiState.value = AnalysisUiState.Loading(current.url, isDeep = (lastMode == "deep"))
             analyzeProduct(current.url, lastMode)
         }
     }
